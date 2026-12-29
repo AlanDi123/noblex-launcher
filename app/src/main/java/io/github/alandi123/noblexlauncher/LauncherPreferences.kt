@@ -1,6 +1,7 @@
 package io.github.alandi123.noblexlauncher
 
 import android.content.Context
+import android.content.SharedPreferences
 import org.json.JSONObject
 
 class LauncherPreferences(context: Context) {
@@ -118,7 +119,25 @@ class LauncherPreferences(context: Context) {
     fun recentPackages(): List<String> =
         preferences.getString(KEY_RECENTS, "").orEmpty().split('\n').filter(String::isNotBlank)
 
-    fun wallpaperDim(): Int = preferences.getInt(KEY_WALLPAPER_DIM, DEFAULT_DIM)
+    /** Reads through [SharedPreferences.getAll] so a wrongly typed value from a backup can never crash HOME. */
+    fun appearance(): Appearance = Appearance.fromEntries(preferences.all)
+
+    fun setAppearance(appearance: Appearance) {
+        val editor = preferences.edit()
+        appearance.toEntries().forEach { (key, value) ->
+            if (value is Int) editor.putInt(key, value) else editor.putString(key, value as String)
+        }
+        editor.apply()
+    }
+
+    /** Device-specific, so it is never part of a backup. Null means "let Android decide". */
+    fun displayMode(): String? = preferences.getString(KEY_DISPLAY_MODE, null)
+
+    fun setDisplayMode(value: String?) {
+        preferences.edit().putString(KEY_DISPLAY_MODE, value).apply()
+    }
+
+    fun wallpaperDim(): Int = (preferences.all[KEY_WALLPAPER_DIM] as? Int ?: DEFAULT_DIM).coerceIn(0, MAX_DIM)
 
     fun setWallpaperDim(value: Int) {
         preferences.edit().putInt(KEY_WALLPAPER_DIM, value.coerceIn(0, MAX_DIM)).apply()
@@ -176,7 +195,7 @@ class LauncherPreferences(context: Context) {
         const val DEFAULT_CATEGORY = "Otras"
 
         fun isBackedUpKey(key: String): Boolean =
-            key in BACKUP_KEYS || key.startsWith(KEY_CATEGORY_PREFIX)
+            key in BACKUP_KEYS || key in Appearance.KEYS || key.startsWith(KEY_CATEGORY_PREFIX)
         private val BACKUP_KEYS = setOf(
             "favorites", "hidden", "order", "recents", "custom_categories", "category_order", "wallpaper_dim",
         )
@@ -192,6 +211,7 @@ class LauncherPreferences(context: Context) {
         private const val KEY_CATEGORY_ORDER = "category_order"
         private const val KEY_WALLPAPER_DIM = "wallpaper_dim"
         private const val KEY_WALLPAPER_URI = "wallpaper_uri"
+        private const val KEY_DISPLAY_MODE = "display_mode"
         private const val KEY_LAST_RELEASE = "last_release"
         private const val MAX_RECENTS = 12
     }

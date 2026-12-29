@@ -3,6 +3,7 @@ package io.github.alandi123.noblexlauncher
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.provider.Settings
 
 /** Opens official system screens only. Each entry tries supported intents in order and reports success. */
@@ -34,6 +35,18 @@ object SystemShortcuts {
         Intent(Settings.ACTION_MANAGE_ALL_APPLICATIONS_SETTINGS),
         Intent(Settings.ACTION_APPLICATION_SETTINGS),
         Intent(Settings.ACTION_SETTINGS),
+    )
+
+    fun openDisplay(context: Context): Boolean = startFirst(
+        context,
+        Intent(Settings.ACTION_DISPLAY_SETTINGS),
+        Intent(Settings.ACTION_SETTINGS),
+    )
+
+    /** Android's own page for one app: storage, permissions, force stop and uninstall. */
+    fun openAppDetails(context: Context, packageName: String): Boolean = startFirst(
+        context,
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)),
     )
 
     fun openHomeSettings(context: Context): Boolean = startFirst(context, Intent(Settings.ACTION_HOME_SETTINGS))

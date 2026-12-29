@@ -30,7 +30,7 @@ class BackupManager(private val context: Context, private val preferences: Launc
             sourcePackage = context.packageName,
             launcherVersion = BuildConfig.VERSION_NAME,
             createdAtMillis = now.time,
-            wallpaper = wallpaperFile.takeIf(File::isFile)?.takeIf { it.length() <= PreferencesBackup.MAX_WALLPAPER_BYTES }?.readBytes(),
+            wallpaper = wallpaperFile.takeIf { preferences.wallpaperUri() != null && it.isFile }?.takeIf { it.length() <= PreferencesBackup.MAX_WALLPAPER_BYTES }?.readBytes(),
         )
         val name = "noblex-launcher-backup-${SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(now)}.json"
         val file = File(directory, name)
@@ -83,7 +83,12 @@ class BackupManager(private val context: Context, private val preferences: Launc
             }
         }
         preferences.replaceEntries(contents.entries)
-        if (contents.wallpaper != null) preferences.setWallpaperUri(Uri.fromFile(wallpaperFile).toString())
+        if (contents.wallpaper != null) {
+            preferences.setWallpaperUri(Uri.fromFile(wallpaperFile).toString())
+        } else if (Appearance.KEY_SCENE in contents.entries) {
+            // The backup was made with a bundled wallpaper, so the current custom image must not win.
+            preferences.setWallpaperUri(null)
+        }
         return contents.entries.size
     }
 

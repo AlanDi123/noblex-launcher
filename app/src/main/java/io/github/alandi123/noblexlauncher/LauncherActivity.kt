@@ -1,6 +1,12 @@
 package io.github.alandi123.noblexlauncher
 
+import android.animation.Animator
+import android.animation.AnimatorSet
+import android.animation.ObjectAnimator
+import android.animation.PropertyValuesHolder
+import android.animation.ValueAnimator
 import android.app.Activity
+import android.app.ActivityOptions
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.ComponentName
@@ -13,20 +19,28 @@ import android.bluetooth.BluetoothAdapter
 import java.io.ByteArrayOutputStream
 import android.content.Intent
 import android.content.IntentFilter
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.LightingColorFilter
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.os.Process
+import android.text.InputFilter
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
+import android.view.animation.AccelerateDecelerateInterpolator
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.Interpolator
+import android.view.animation.OvershootInterpolator
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -34,26 +48,56 @@ import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
 import java.io.IOException
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 
-class LauncherActivity : Activity() {
+open class LauncherActivity : Activity(), LookHost {
     private val preferences by lazy { LauncherPreferences(this) }
     private val appDiscovery by lazy { AppDiscovery(this) }
     private val tvInputRepository by lazy { TvInputRepository(this) }
     private val changhongTvAdapter by lazy { ChanghongTvAdapter(this) }
     private val backupManager by lazy { BackupManager(this, preferences) }
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val worker: ExecutorService = Executors.newSingleThreadExecutor()
+    private val worker: ExecutorService = Executors.newSingleThreadExecutor { task ->
+        // Icons and wallpapers must never compete with the UI thread on a small processor.
+        Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            task.run()
+        }, "noblex-worker")
+    }
+    private val wallpaperStore by lazy { WallpaperStore(this) }
+    private val deviceProfile by lazy { DeviceProfile.read(this) }
+    private val lookPanels by lazy { LookPanels(this) }
+    private val panelFocus = HashMap<String, Int>()
+
+    final override lateinit var look: Appearance
+        private set
+    private lateinit var theme: LauncherTheme
+    private lateinit var governor: PerformanceGovernor
+    private lateinit var budget: VisualBudget
+    private lateinit var frameMonitor: FrameMonitor
+    private var wallpaperAccent: Int? = null
+    private var thermalStatus: Int? = null
+    private var stopThermalUpdates: (() -> Unit)? = null
+    private var framesSeen = 0
+    private var framesSlow = 0
+    private var livingAnimator: Animator? = null
+    private val entranceAnimators = ArrayList<Animator>()
+    private val cardCache = HashMap<String, CachedCard>()
+    private var swallowKeyUp = NO_KEY
+
+    private class CachedCard(val app: LaunchableApp, val favorite: Boolean, val view: View)
 
     private var apps = emptyList<LaunchableApp>()
     private var appsLoaded = false
@@ -61,14 +105,17 @@ class LauncherActivity : Activity() {
     private var destroyed = false
 
     private lateinit var wallpaperView: ImageView
-    private lateinit var dimView: View
+    private lateinit var root: FrameLayout
+    private lateinit var contentRoot: LinearLayout
+    private lateinit var headerHost: FrameLayout
+    private lateinit var idleScreen: IdleScreen
     private lateinit var contentHost: LinearLayout
     private lateinit var clockView: TextView
     private lateinit var dateView: TextView
     private lateinit var updateBadge: TextView
     private lateinit var wifiPillStatus: TextView
     private lateinit var bluetoothPillStatus: TextView
-    private var wallpaperBitmap: Bitmap? = null
+    private var wallpaperLoaded = false
     private var firstCardTag: String? = null
     private var started = false
     private var networkCallbackRegistered = false
@@ -76,10 +123,14 @@ class LauncherActivity : Activity() {
     private val clockRunnable = object : Runnable {
         override fun run() {
             updateClock()
+            applyDim()
+            if (idleScreen.visibility == View.VISIBLE) idleScreen.drift(budget.focusMs * 6)
             val now = System.currentTimeMillis()
             mainHandler.postDelayed(this, CLOCK_UPDATE_MS - now % CLOCK_UPDATE_MS + 50L)
         }
     }
+
+    private val idleRunnable = Runnable { enterIdle() }
 
     private val reloadAppsRunnable = Runnable { reloadApps() }
 
@@ -109,17 +160,33 @@ class LauncherActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        look = preferences.appearance()
+        theme = LauncherTheme(this, accentColor(), look.corners)
+        governor = PerformanceGovernor(look.performance, deviceProfile.startLevel())
+        budget = VisualBudget.of(governor.level, look)
         setContentView(buildShell())
+        frameMonitor = FrameMonitor(window, DisplayModes.frameIntervalNanos(this)) { total, slow ->
+            mainHandler.post { onFramesMeasured(total, slow) }
+        }
+        DisplayModes.apply(this, preferences.displayMode())
         refreshContent(FOCUS_FIRST_CARD)
-        UpdateScheduler.schedule(this)
+        scheduleUpdates()
         if (savedInstanceState == null && !preferences.introSeen()) {
             mainHandler.post { if (!isFinishing && !isDestroyed) showIntro() }
         }
     }
 
+    /** Separate so tests can open HOME without WorkManager. */
+    protected open fun scheduleUpdates() = UpdateScheduler.schedule(this)
+
     override fun onStart() {
         super.onStart()
         started = true
+        governor.onMemory(DeviceProfile.memory(this)?.lowMemory ?: false)
+        updateBudget()
+        startThermalUpdates()
+        frameMonitor.start()
+        scheduleIdle()
         registerReceiver(
             packageReceiver,
             IntentFilter().apply {
@@ -146,6 +213,12 @@ class LauncherActivity : Activity() {
 
     override fun onStop() {
         started = false
+        frameMonitor.stop()
+        stopThermalUpdates?.invoke()
+        stopThermalUpdates = null
+        mainHandler.removeCallbacks(idleRunnable)
+        leaveIdle(animate = false)
+        updateLivingWallpaper()
         mainHandler.removeCallbacks(clockRunnable)
         mainHandler.removeCallbacks(reloadAppsRunnable)
         mainHandler.removeCallbacks(statusRunnable)
@@ -164,8 +237,8 @@ class LauncherActivity : Activity() {
     override fun onDestroy() {
         destroyed = true
         worker.shutdownNow()
+        mainHandler.removeCallbacksAndMessages(null)
         wallpaperView.setImageDrawable(null)
-        wallpaperBitmap = null
         super.onDestroy()
     }
 
@@ -173,15 +246,19 @@ class LauncherActivity : Activity() {
         super.onTrimMemory(level)
         if (level >= TRIM_MEMORY_BACKGROUND && !started) {
             wallpaperView.setImageDrawable(null)
-            wallpaperBitmap = null
+            wallpaperLoaded = false
+        } else if (level in TRIM_MEMORY_RUNNING_LOW until TRIM_MEMORY_UI_HIDDEN) {
+            if (governor.onMemory(true)) updateBudget()
         }
     }
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         // HOME pressed while the launcher is already on top: go back to the start of the dashboard.
-        if (currentFilter != FILTER_ALL) currentFilter = FILTER_ALL
-        refreshContent(FOCUS_FIRST_CARD)
+        leaveIdle(animate = false)
+        val changed = currentFilter != FILTER_ALL
+        currentFilter = FILTER_ALL
+        refreshContent(FOCUS_FIRST_CARD, animate = changed)
     }
 
     @Deprecated("Deprecated in Android API; retained for API 28 compatibility.")
@@ -189,13 +266,28 @@ class LauncherActivity : Activity() {
         // A home screen never exits; Back only returns from a filtered view to "Todas".
         if (currentFilter != FILTER_ALL) {
             currentFilter = FILTER_ALL
-            refreshContent("$TAG_CHIP$FILTER_ALL")
+            refreshContent("$TAG_CHIP$FILTER_ALL", animate = true)
         }
+    }
+
+    /** Any key wakes the idle clock, and that first key only wakes: it must not open whatever had focus. */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        scheduleIdle()
+        if (event.action == KeyEvent.ACTION_DOWN && idleScreen.visibility == View.VISIBLE) {
+            swallowKeyUp = event.keyCode
+            leaveIdle(animate = true)
+            return true
+        }
+        if (event.keyCode == swallowKeyUp) {
+            if (event.action == KeyEvent.ACTION_UP) swallowKeyUp = NO_KEY
+            return true
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_MENU) {
-            val tag = currentFocus?.tag as? String
+            val tag = window.currentFocus?.tag as? String
             when {
                 tag?.startsWith(TAG_APP) == true -> {
                     val packageName = tag.removePrefix(TAG_APP)
@@ -207,6 +299,16 @@ class LauncherActivity : Activity() {
                 }
                 else -> showSettings()
             }
+            return true
+        }
+        if (keyCode == KeyEvent.KEYCODE_SEARCH) {
+            askSearch()
+            return true
+        }
+        if (look.numberKeys && keyCode in KeyEvent.KEYCODE_1..KeyEvent.KEYCODE_9 && event?.repeatCount == 0) {
+            val position = keyCode - KeyEvent.KEYCODE_1
+            val app = visibleApps(FILTER_FAVORITES).getOrNull(position)
+            if (app != null) launchApp(app) else toast("No tienes un favorito en la posición ${position + 1}.")
             return true
         }
         return super.onKeyDown(keyCode, event)
@@ -238,7 +340,7 @@ class LauncherActivity : Activity() {
         Toast.makeText(this, "Preparando el fondo…", Toast.LENGTH_SHORT).show()
         runOnWorker {
             val result = try {
-                Result.success(saveWallpaper(uri))
+                Result.success(wallpaperStore.save(uri, resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels))
             } catch (error: IOException) {
                 Result.failure<File>(error)
             } catch (error: SecurityException) {
@@ -250,8 +352,7 @@ class LauncherActivity : Activity() {
                 result.fold(
                     onSuccess = { file ->
                         preferences.setWallpaperUri(Uri.fromFile(file).toString())
-                        wallpaperBitmap = null
-                        loadWallpaperIfNeeded()
+                        reloadWallpaper()
                     },
                     onFailure = { error ->
                         Toast.makeText(this, error.message ?: "No se pudo guardar el fondo.", Toast.LENGTH_LONG).show()
@@ -279,7 +380,7 @@ class LauncherActivity : Activity() {
     // ---------------------------------------------------------------- layout
 
     private fun buildShell(): View {
-        val root = FrameLayout(this).apply { setBackgroundColor(Color.rgb(16, 23, 25)) }
+        root = FrameLayout(this)
         val match = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
 
         wallpaperView = ImageView(this).apply {
@@ -287,13 +388,8 @@ class LauncherActivity : Activity() {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         root.addView(wallpaperView, match)
-
-        dimView = View(this).apply {
-            setBackgroundColor(Color.BLACK)
-            alpha = preferences.wallpaperDim() / 100f
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        }
-        root.addView(dimView, match)
+        applyDim()
+        applyDepth()
 
         val scrim = View(this).apply {
             background = getDrawable(R.drawable.scrim)
@@ -301,24 +397,27 @@ class LauncherActivity : Activity() {
         }
         root.addView(scrim, match)
 
-        val content = LinearLayout(this).apply {
+        contentRoot = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(48), dp(26), dp(48), dp(22))
             clipChildren = false
             clipToPadding = false
         }
-        content.addView(buildHeader())
-        content.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
+        headerHost = FrameLayout(this).apply { addView(buildHeader()) }
+        contentRoot.addView(headerHost)
+        contentRoot.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
         contentHost = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             clipChildren = false
             clipToPadding = false
         }
-        content.addView(contentHost, LinearLayout.LayoutParams(
+        contentRoot.addView(contentHost, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
         ))
-        root.addView(content, match)
+        root.addView(contentRoot, match)
+        idleScreen = IdleScreen(this)
+        root.addView(idleScreen, match)
         return root
     }
 
@@ -329,17 +428,19 @@ class LauncherActivity : Activity() {
         }
         val brand = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         brand.addView(text("NOBLEX", 26f, Color.WHITE, bold = true))
-        brand.addView(text("L A U N C H E R", 12f, Color.rgb(200, 214, 211)))
-        updateBadge = text("", 13f, Color.rgb(190, 226, 205), bold = true).apply { visibility = View.GONE }
+        brand.addView(text("L A U N C H E R", 12f, theme.accent))
+        updateBadge = text("", 13f, theme.accent, bold = true).apply { visibility = View.GONE }
         brand.addView(updateBadge)
         row.addView(brand)
         row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
 
         val wifi = statusPill("Wi-Fi", R.drawable.ic_wifi, TAG_WIFI) { showWifi() }
         wifiPillStatus = wifi.second
+        wifi.first.visibility = if (look.showStatus) View.VISIBLE else View.GONE
         row.addView(wifi.first, LinearLayout.LayoutParams(dp(196), dp(52)).apply { marginEnd = dp(12) })
         val bluetooth = statusPill("Bluetooth", R.drawable.ic_bluetooth, TAG_BLUETOOTH) { showBluetooth() }
         bluetoothPillStatus = bluetooth.second
+        bluetooth.first.visibility = wifi.first.visibility
         row.addView(bluetooth.first, LinearLayout.LayoutParams(dp(176), dp(52)).apply { marginEnd = dp(12) })
 
         val settings = statusPill("Ajustes", R.drawable.ic_settings, TAG_SETTINGS) { showSettings() }
@@ -352,7 +453,10 @@ class LauncherActivity : Activity() {
             gravity = Gravity.END
         }
         clockView = text("", 44f, Color.WHITE, bold = true).apply { gravity = Gravity.END }
-        dateView = text("", 17f, Color.rgb(226, 234, 232)).apply { gravity = Gravity.END }
+        dateView = text("", 17f, Color.rgb(226, 234, 232)).apply {
+            gravity = Gravity.END
+            visibility = if (look.showDate) View.VISIBLE else View.GONE
+        }
         clockBlock.addView(clockView)
         clockBlock.addView(dateView)
         row.addView(clockBlock)
@@ -382,13 +486,13 @@ class LauncherActivity : Activity() {
             isFocusable = true
             isClickable = true
             this.tag = tag
-            background = getDrawable(R.drawable.focus_chip)
+            background = theme.chip()
             setPadding(dp(14), 0, dp(12), 0)
             setOnClickListener { onClick() }
             setOnFocusChangeListener { _, focused ->
-                val ink = if (focused) Color.rgb(24, 36, 37) else Color.WHITE
+                val ink = if (focused) theme.ink else Color.WHITE
                 name.setTextColor(ink)
-                status.setTextColor(if (focused) Color.rgb(48, 66, 64) else Color.rgb(200, 214, 211))
+                status.setTextColor(if (focused) theme.softInk else Color.rgb(200, 214, 211))
                 glyph.imageTintList = ColorStateList.valueOf(if (focused) ink else Color.rgb(228, 238, 234))
             }
         }
@@ -409,31 +513,44 @@ class LauncherActivity : Activity() {
     }
 
     /** Rebuilds only the lower area; the wallpaper, clock and header persist across rebuilds. */
-    private fun refreshContent(focusTag: String?) {
+    private fun refreshContent(focusTag: String?, animate: Boolean = false) {
+        entranceAnimators.forEach(Animator::end)
+        entranceAnimators.clear()
         contentHost.removeAllViews()
         firstCardTag = null
         contentHost.addView(sectionTitle(when (currentFilter) {
             FILTER_INPUTS -> "Entradas de TV"
             FILTER_TOOLS -> "Herramientas"
-            else -> "Tus aplicaciones"
+            FILTER_ALL -> if (look.greeting) greeting() else "Tus aplicaciones"
+            else -> currentFilter
         }))
         contentHost.addView(buildFilters(), marginBottom = dp(6))
-        when {
-            currentFilter == FILTER_INPUTS -> contentHost.addView(buildInputRow())
-            !appsLoaded -> contentHost.addView(message("Cargando aplicaciones…"))
-            else -> contentHost.addView(buildAppRow())
+        val area = when {
+            currentFilter == FILTER_INPUTS -> buildInputRow()
+            !appsLoaded -> message("Cargando aplicaciones…")
+            else -> buildAppArea()
         }
-        contentHost.addView(
-            text("MENU: organizar  ·  ATRÁS: volver a Todas  ·  Ajustes → Ayuda", 15f, Color.rgb(205, 218, 215)),
-            marginTop = dp(10),
-        )
+        contentHost.addView(area)
+        if (look.showHints) {
+            val shortcuts = if (look.numberKeys) "  ·  1-9: favoritos" else ""
+            contentHost.addView(
+                text("MENU: organizar  ·  ATRÁS: volver a Todas$shortcuts", 15f, Color.rgb(205, 218, 215)),
+                marginTop = dp(10),
+            )
+        }
         updateClock()
         refreshStatusPills()
         restoreFocus(focusTag)
+        if (animate) playEntrance(area)
+    }
+
+    private fun greeting(): String {
+        val hello = LauncherLogic.greeting(Calendar.getInstance().get(Calendar.HOUR_OF_DAY))
+        return if (look.userName.isEmpty()) hello else "$hello, ${look.userName}"
     }
 
     private fun restoreFocus(focusTag: String?) {
-        val target = focusTag?.takeIf { it != FOCUS_FIRST_CARD }?.let(contentHost::findViewWithTag)
+        val target = focusTag?.takeIf { it != FOCUS_FIRST_CARD }?.let { root.findViewWithTag<View>(it) }
             ?: firstCardTag?.let { contentHost.findViewWithTag<View>(it) }
             ?: contentHost.findViewWithTag("$TAG_CHIP$currentFilter")
         target?.requestFocus()
@@ -454,7 +571,7 @@ class LauncherActivity : Activity() {
         filters.forEach { filter ->
             val chip = button(filter) {
                 currentFilter = filter
-                refreshContent("$TAG_CHIP$filter")
+                refreshContent("$TAG_CHIP$filter", animate = true)
             }
             chip.tag = "$TAG_CHIP$filter"
             chip.setPadding(dp(22), 0, dp(22), 0)
@@ -468,21 +585,21 @@ class LauncherActivity : Activity() {
         return scroll
     }
 
-    private fun visibleApps(): List<LaunchableApp> {
+    private fun visibleApps(filter: String = currentFilter): List<LaunchableApp> {
         val hidden = preferences.hiddenApps()
         val favorites = preferences.favorites()
         val order = preferences.orderedPackages()
         val recents = preferences.recentPackages()
         val candidates = apps.filterNot { it.packageName in hidden }
         val validCategories = preferences.categories()
-        return when (currentFilter) {
+        return when (filter) {
             FILTER_RECENT -> candidates.filter { it.packageName in recents }.sortedBy { recents.indexOf(it.packageName) }
             else -> candidates
                 .filter { app ->
-                    when (currentFilter) {
+                    when (filter) {
                         FILTER_FAVORITES -> app.packageName in favorites
                         FILTER_ALL -> true
-                        else -> categoryOf(app, validCategories) == currentFilter
+                        else -> categoryOf(app, validCategories) == filter
                     }
                 }
                 .sortedWith(
@@ -493,7 +610,7 @@ class LauncherActivity : Activity() {
         }
     }
 
-    private fun buildAppRow(): View {
+    private fun buildAppArea(): View {
         val visibleApps = visibleApps()
         if (visibleApps.isEmpty() && currentFilter != FILTER_TOOLS) {
             return message(
@@ -505,36 +622,99 @@ class LauncherActivity : Activity() {
             )
         }
         val favorites = preferences.favorites()
-        val scroll = cardScroll()
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            clipChildren = false
-        }
-        if (currentFilter == FILTER_TOOLS) {
-            tools().forEach { tool ->
-                val card = createToolCard(tool)
-                if (firstCardTag == null) firstCardTag = card.tag as String
-                row.addView(card, LinearLayout.LayoutParams(dp(CARD_WIDTH_DP), dp(CARD_HEIGHT_DP)).apply {
-                    marginEnd = dp(CARD_GAP_DP)
-                })
-            }
-        }
-        visibleApps.forEachIndexed { index, app ->
-            val card = createAppCard(app, app.packageName in favorites)
-            if (firstCardTag == null) firstCardTag = card.tag as String
-            row.addView(card, LinearLayout.LayoutParams(dp(CARD_WIDTH_DP), dp(CARD_HEIGHT_DP)).apply {
-                marginEnd = dp(CARD_GAP_DP)
-            })
-        }
-        scroll.addView(row)
-        return scroll
+        val cards = ArrayList<View>()
+        if (currentFilter == FILTER_TOOLS) tools().mapTo(cards, ::createToolCard)
+        visibleApps.mapTo(cards) { appCard(it, it.packageName in favorites) }
+        return arrange(cards)
     }
 
-    private fun cardScroll() = HorizontalScrollView(this).apply {
-        isHorizontalScrollBarEnabled = false
-        clipToPadding = false
-        clipChildren = false
-        setPadding(dp(6), dp(10), dp(6), dp(10))
+    /** Places the cards in the chosen layout and links their position with the wallpaper depth effect. */
+    private fun arrange(cards: List<View>): View {
+        firstCardTag = cards.firstOrNull()?.tag as? String
+        val columns = if (look.layout == HomeLayout.GRID) gridColumns() else cards.size.coerceAtLeast(1)
+        // The grid stretches its cards a little so that the columns fill the whole width.
+        val cardWidth = if (look.layout == HomeLayout.GRID) gridWidth() / columns - dp(CARD_GAP_DP) else dp(look.cardSize.widthDp)
+        cards.forEachIndexed { index, card ->
+            card.setTag(R.id.card_position, if (columns > 1) (index % columns) / (columns - 1f) else 0.5f)
+        }
+        val rows = cards.chunked(columns).map { group ->
+            LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                clipChildren = false
+                group.forEach { card ->
+                    addView(card, LinearLayout.LayoutParams(cardWidth, dp(cardHeightDp())).apply {
+                        marginEnd = dp(CARD_GAP_DP)
+                    })
+                }
+            }
+        }
+        if (look.layout == HomeLayout.ROW) return CardStrip(this).apply { rows.firstOrNull()?.let(::addView) }
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+        }
+        rows.forEachIndexed { index, row -> column.addView(row, marginTop = if (index == 0) 0 else dp(CARD_GAP_DP)) }
+        return CardGrid(this, dp(GRID_HEIGHT_DP)).apply { addView(column) }
+    }
+
+    /** Room for the grid, counting the gap that follows the last card of each row. */
+    private fun gridWidth(): Int =
+        resources.displayMetrics.widthPixels - dp(2 * 48 + 2 * STRIP_PADDING_DP) + dp(CARD_GAP_DP)
+
+    private fun gridColumns(): Int = (gridWidth() / dp(look.cardSize.widthDp + CARD_GAP_DP)).coerceAtLeast(1)
+
+    private fun cardHeightDp(): Int = look.cardSize.artworkDp + if (look.showLabels) LABELED_EXTRA_DP else PLAIN_EXTRA_DP
+
+    /** Horizontal shelf. Its fading-edge length keeps the next card in view, so there is always a hint of more. */
+    private class CardStrip(context: Context) : HorizontalScrollView(context) {
+        init {
+            val density = resources.displayMetrics.density
+            isHorizontalScrollBarEnabled = false
+            clipToPadding = false
+            clipChildren = false
+            setFadingEdgeLength((110 * density).toInt())
+            setPadding((STRIP_PADDING_DP * density).toInt(), (10 * density).toInt(), (STRIP_PADDING_DP * density).toInt(), (10 * density).toInt())
+        }
+
+        // Cards do not overlap, so fading them needs no off-screen buffer.
+        override fun hasOverlappingRendering() = false
+    }
+
+    private class CardGrid(context: Context, private val maxHeight: Int) : ScrollView(context) {
+        private val bleed = (STRIP_PADDING_DP * 4 * resources.displayMetrics.density).toInt()
+
+        init {
+            val density = resources.displayMetrics.density
+            isVerticalScrollBarEnabled = false
+            clipToPadding = false
+            clipChildren = false
+            setFadingEdgeLength((40 * density).toInt())
+            setPadding((STRIP_PADDING_DP * density).toInt(), (10 * density).toInt(), (STRIP_PADDING_DP * density).toInt(), (10 * density).toInt())
+        }
+
+        override fun hasOverlappingRendering() = false
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) =
+            super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(maxHeight, MeasureSpec.AT_MOST))
+
+        override fun onSizeChanged(width: Int, height: Int, oldWidth: Int, oldHeight: Int) {
+            super.onSizeChanged(width, height, oldWidth, oldHeight)
+            // Focused cards may grow sideways and rows run on to the screen edge, but never over the categories.
+            clipBounds = Rect(-bleed, 0, width + bleed, height + bleed * 2)
+        }
+    }
+
+    /** Reuses card views between categories: switching is then a re-attach instead of a full rebuild. */
+    private fun appCard(app: LaunchableApp, favorite: Boolean): View {
+        cardCache[app.packageName]?.takeIf { it.app === app && it.favorite == favorite }?.let { cached ->
+            (cached.view.parent as? ViewGroup)?.removeView(cached.view)
+            cached.view.animate().cancel()
+            cached.view.scaleX = 1f
+            cached.view.scaleY = 1f
+            cached.view.elevation = 0f
+            return cached.view
+        }
+        return createAppCard(app, favorite).also { cardCache[app.packageName] = CachedCard(app, favorite, it) }
     }
 
     private fun createAppCard(app: LaunchableApp, favorite: Boolean): View {
@@ -549,19 +729,19 @@ class LauncherActivity : Activity() {
             gravity = Gravity.CENTER_HORIZONTAL
             isFocusable = true
             isClickable = true
-            background = getDrawable(R.drawable.focus_card)
+            background = theme.card()
             setPadding(dp(10), dp(10), dp(10), dp(8))
             contentDescription = app.label + if (favorite) ", favorita" else ""
             tag = "$TAG_APP${app.packageName}"
             setOnFocusChangeListener { view, hasFocus -> focusScale(view, hasFocus) }
-            setOnClickListener { launchApp(app) }
+            setOnClickListener { launchApp(app, it) }
             setOnLongClickListener {
                 showAppActions(app)
                 true
             }
         }
         val artwork = ImageView(this).apply {
-            background = getDrawable(R.drawable.card_tile)
+            background = theme.tile()
             outlineProvider = ViewOutlineProvider.BACKGROUND
             clipToOutline = true
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -570,19 +750,270 @@ class LauncherActivity : Activity() {
                 scaleType = ImageView.ScaleType.CENTER_CROP
             } else {
                 setImageDrawable(app.icon)
-                scaleType = ImageView.ScaleType.CENTER_INSIDE
+                scaleType = ImageView.ScaleType.FIT_CENTER
                 setPadding(dp(22), dp(14), dp(22), dp(14))
             }
         }
-        card.addView(artwork, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(ARTWORK_HEIGHT_DP)))
-        card.addView(label, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        card.addView(artwork, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(look.cardSize.artworkDp)))
+        if (look.showLabels) card.addView(label, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         return card
     }
 
     private fun focusScale(view: View, hasFocus: Boolean) {
+        val scale = if (hasFocus) budget.focusScale else 1f
         view.animate().cancel()
-        view.animate().scaleX(if (hasFocus) 1.06f else 1f).scaleY(if (hasFocus) 1.06f else 1f).setDuration(120L)
-        view.elevation = if (hasFocus) dp(8).toFloat() else 0f
+        if (budget.animated) {
+            view.animate().scaleX(scale).scaleY(scale).setDuration(budget.focusMs)
+                .setInterpolator(if (hasFocus && budget.overshoot) FOCUS_IN else FOCUS_OUT)
+        } else {
+            view.scaleX = scale
+            view.scaleY = scale
+        }
+        view.elevation = if (hasFocus && budget.shadows) dp(if (budget.glow) 16 else 8).toFloat() else 0f
+        if (hasFocus) {
+            val shadow = if (budget.glow) theme.accent else Color.BLACK
+            view.outlineSpotShadowColor = shadow
+            view.outlineAmbientShadowColor = shadow
+            (view.getTag(R.id.card_position) as? Float)?.let(::moveDepth)
+        }
+    }
+
+    private fun playEntrance(area: View) {
+        if (budget.entrance == Entrance.NONE) return
+        val rise = dp(22).toFloat()
+        val cards = ((area as? ViewGroup)?.getChildAt(0) as? ViewGroup)
+            ?.let { if (look.layout == HomeLayout.GRID && area is CardGrid) it.getChildAt(0) as? ViewGroup else it }
+        val targets = if (budget.entrance == Entrance.STAGGER && cards != null) {
+            (0 until minOf(cards.childCount, MAX_STAGGERED)).map(cards::getChildAt)
+        } else {
+            listOf(area)
+        }
+        targets.forEachIndexed { index, target ->
+            entranceAnimators += ObjectAnimator.ofPropertyValuesHolder(
+                target,
+                PropertyValuesHolder.ofFloat(View.ALPHA, 0f, 1f),
+                PropertyValuesHolder.ofFloat(View.TRANSLATION_Y, rise, 0f),
+            ).apply {
+                duration = budget.entranceMs
+                startDelay = index * budget.entranceMs / 7
+                interpolator = FOCUS_OUT
+                target.alpha = 0f
+                start()
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- look and performance
+
+    override val activity: Activity get() = this
+    override val hasUserImage: Boolean get() = wallpaperStore.userFile.isFile
+    override val userImageActive: Boolean get() = preferences.wallpaperUri() != null && hasUserImage
+
+    private fun accentColor(): Int =
+        if (look.accent == AccentChoice.AUTO) wallpaperAccent ?: look.accent.color else look.accent.color
+
+    /** Saves and applies every visual option at once, keeping the focused element. */
+    override fun applyLook(look: Appearance) {
+        val previous = this.look
+        this.look = look
+        preferences.setAppearance(look)
+        if (previous.performance != look.performance) {
+            governor = PerformanceGovernor(look.performance, deviceProfile.startLevel())
+            thermalStatus?.let(governor::onThermal)
+            governor.onMemory(DeviceProfile.memory(this)?.lowMemory ?: false)
+        }
+        updateBudget()
+        rebuildLook()
+        if (previous.scene != look.scene && !userImageActive) reloadWallpaper()
+        applyDim()
+        scheduleIdle()
+    }
+
+    private fun rebuildLook() {
+        val focusTag = window.currentFocus?.tag as? String ?: FOCUS_FIRST_CARD
+        theme = LauncherTheme(this, accentColor(), look.corners)
+        cardCache.clear()
+        headerHost.removeAllViews()
+        headerHost.addView(buildHeader())
+        refreshUpdateBadge()
+        refreshContent(focusTag)
+    }
+
+    private fun updateBudget() {
+        budget = VisualBudget.of(governor.level, look)
+        applyDepth()
+        updateLivingWallpaper()
+    }
+
+    private fun onFramesMeasured(total: Int, slow: Int) {
+        if (destroyed) return
+        framesSeen = total
+        framesSlow = slow
+        if (governor.onFrames(total, slow)) updateBudget()
+    }
+
+    private fun startThermalUpdates() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || stopThermalUpdates != null) return
+        val power = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        val listener = PowerManager.OnThermalStatusChangedListener { status ->
+            thermalStatus = status
+            if (governor.onThermal(status)) updateBudget()
+        }
+        try {
+            power.addThermalStatusListener(mainExecutor, listener)
+            stopThermalUpdates = { power.removeThermalStatusListener(listener) }
+        } catch (_: RuntimeException) {
+            // Some TV firmwares ship without a thermal service; frames and memory still apply.
+        }
+    }
+
+    override fun performance() = PerformanceSnapshot(
+        deviceProfile, governor.level, governor.limitedByHeat, governor.limitedByMemory, thermalStatus, framesSeen, framesSlow,
+    )
+
+    override fun loadDecoders(onReady: (List<String>) -> Unit) = runOnWorker {
+        val lines = DisplayModes.decoders()
+        runOnUiThread { if (!destroyed) onReady(lines) }
+    }
+
+    override fun displayMode(): String? = preferences.displayMode()
+
+    /** Reverts by itself: if the panel stays black, waiting is enough to get the picture back. */
+    override fun tryDisplayMode(option: DisplayModes.Option?) {
+        DisplayModes.apply(this, option?.key)
+        if (option == null) {
+            preferences.setDisplayMode(null)
+            lookPanels.showVideo()
+            return
+        }
+        var keep = false
+        var answered = false
+        lateinit var dialog: android.app.Dialog
+        val expire = Runnable { dialog.dismiss() }
+        dialog = panel().title("¿Se ve bien?")
+            .message("${option.label}. Si no respondes en ${MODE_CONFIRM_MS / 1000} segundos se recupera el modo anterior.")
+            .positive("Conservar") { keep = true; answered = true }
+            .negative("Revertir") { answered = true }
+            .onDismiss {
+                mainHandler.removeCallbacks(expire)
+                // Button actions run right after the panel closes, so the result is read on the next turn.
+                mainHandler.post {
+                    if (keep) preferences.setDisplayMode(option.key) else DisplayModes.apply(this, preferences.displayMode())
+                    if (answered) lookPanels.showVideo()
+                }
+            }
+            .show()
+        mainHandler.postDelayed(expire, MODE_CONFIRM_MS)
+    }
+
+    private fun applyDim(base: Int = preferences.wallpaperDim()) {
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val light = 255 - LauncherLogic.effectiveDim(base, look.nightDim, hour) * 255 / 100
+        // Darkening while the image is drawn avoids one more full-screen translucent layer per frame.
+        wallpaperView.colorFilter = if (light >= 255) null else LightingColorFilter(Color.rgb(light, light, light), 0)
+    }
+
+    private fun applyDepth() {
+        val scale = if (budget.parallax || budget.livingWallpaper) DEPTH_SCALE else 1f
+        if (livingAnimator == null) {
+            wallpaperView.scaleX = scale
+            wallpaperView.scaleY = scale
+        }
+        if (!budget.parallax) {
+            wallpaperView.animate().cancel()
+            wallpaperView.translationX = 0f
+            if (wallpaperLoaded) wallpaperView.alpha = 1f
+        }
+    }
+
+    private fun moveDepth(position: Float) {
+        if (!budget.parallax) return
+        val reach = resources.displayMetrics.widthPixels * (DEPTH_SCALE - 1f) / 2f * 0.9f
+        wallpaperView.animate().translationX((0.5f - position) * 2f * reach)
+            .setDuration(budget.focusMs * 3).setInterpolator(FOCUS_OUT)
+    }
+
+    /** Runs only while HOME is visible and the governor allows the full level. */
+    private fun updateLivingWallpaper() {
+        val wanted = started && budget.livingWallpaper
+        if (wanted == (livingAnimator != null)) return
+        if (!wanted) {
+            livingAnimator?.cancel()
+            livingAnimator = null
+            applyDepth()
+            return
+        }
+        livingAnimator = AnimatorSet().apply {
+            playTogether(listOf(View.SCALE_X, View.SCALE_Y).map { property ->
+                ObjectAnimator.ofFloat(wallpaperView, property, DEPTH_SCALE, LIVING_SCALE).apply {
+                    repeatCount = ValueAnimator.INFINITE
+                    repeatMode = ValueAnimator.REVERSE
+                }
+            })
+            duration = LIVING_PERIOD_MS
+            interpolator = AccelerateDecelerateInterpolator()
+            start()
+        }
+    }
+
+    // ---- idle clock
+
+    private fun scheduleIdle() {
+        mainHandler.removeCallbacks(idleRunnable)
+        if (started && look.idle != IdleDelay.OFF) mainHandler.postDelayed(idleRunnable, look.idle.minutes * 60_000L)
+    }
+
+    private fun enterIdle() {
+        // A menu, the keyboard or a system screen is on top: try again later instead of hiding behind it.
+        if (!hasWindowFocus()) {
+            scheduleIdle()
+            return
+        }
+        updateClock()
+        idleScreen.animate().cancel()
+        idleScreen.alpha = 0f
+        idleScreen.visibility = View.VISIBLE
+        idleScreen.drift(0L)
+        idleScreen.animate().alpha(1f).setDuration(budget.focusMs * 4).withEndAction(null)
+        contentRoot.animate().alpha(0f).setDuration(budget.focusMs * 4)
+    }
+
+    private fun leaveIdle(animate: Boolean) {
+        if (idleScreen.visibility != View.VISIBLE) return
+        val duration = if (animate) budget.focusMs * 2 else 0L
+        idleScreen.animate().cancel()
+        contentRoot.animate().cancel()
+        idleScreen.visibility = View.GONE
+        if (duration > 0L) {
+            contentRoot.animate().alpha(1f).setDuration(duration)
+        } else {
+            contentRoot.alpha = 1f
+        }
+    }
+
+    // ---- search
+
+    private fun askSearch() {
+        askText("Buscar aplicaciones", "Escribe parte del nombre.", "Nombre de la aplicación", "", accept = "Buscar") { query ->
+            val found = LauncherLogic.search(query, apps, LaunchableApp::label)
+            val hidden = preferences.hiddenApps()
+            val results = panel().title("Resultados para «${query.trim()}»")
+            if (found.isEmpty()) results.message("No hay ninguna aplicación instalada con ese nombre.")
+            found.take(MAX_RESULTS).forEach { app ->
+                results.item(app.label, if (app.packageName in hidden) "Oculta" else categoryOf(app)) { launchApp(app) }
+            }
+            results.neutral("Buscar otra vez") { askSearch() }.show()
+        }
+    }
+
+    override fun askUserName(onDone: () -> Unit) {
+        askText(
+            "Tu nombre", "Aparece en el saludo. Déjalo vacío para quitarlo.", "Nombre", look.userName,
+            maxLength = Appearance.MAX_NAME_LENGTH, onCancel = onDone,
+        ) { name ->
+            applyLook(look.copy(userName = Appearance.cleanName(name)))
+            onDone()
+        }
     }
 
     private fun iconCard(tag: String, title: String, subtitle: String, icon: Int, description: String, onClick: () -> Unit): View {
@@ -591,7 +1022,7 @@ class LauncherActivity : Activity() {
             gravity = Gravity.CENTER_HORIZONTAL
             isFocusable = true
             isClickable = true
-            background = getDrawable(R.drawable.focus_card)
+            background = theme.card()
             setPadding(dp(10), dp(10), dp(10), dp(8))
             contentDescription = description
             this.tag = tag
@@ -599,7 +1030,7 @@ class LauncherActivity : Activity() {
             setOnClickListener { onClick() }
         }
         val artwork = ImageView(this).apply {
-            background = getDrawable(R.drawable.card_tile)
+            background = theme.tile()
             outlineProvider = ViewOutlineProvider.BACKGROUND
             clipToOutline = true
             setImageResource(icon)
@@ -607,7 +1038,7 @@ class LauncherActivity : Activity() {
             setPadding(dp(40), dp(24), dp(40), dp(24))
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        card.addView(artwork, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(ARTWORK_HEIGHT_DP)))
+        card.addView(artwork, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(look.cardSize.artworkDp)))
         card.addView(text(title, 16f, Color.WHITE, bold = true).apply {
             gravity = Gravity.CENTER
             maxLines = 1
@@ -626,25 +1057,17 @@ class LauncherActivity : Activity() {
 
     private fun buildInputRow(): View {
         val inputs = tvInputRepository.discover()
-        val scroll = cardScroll()
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            clipChildren = false
-        }
-        val live = iconCard("${TAG_INPUT}live-tv", "TV en vivo", "Aplicación de TV", R.drawable.ic_tv, "TV en vivo") { openTelevisionApp() }
-        firstCardTag = live.tag as String
-        row.addView(live, LinearLayout.LayoutParams(dp(CARD_WIDTH_DP), dp(CARD_HEIGHT_DP)).apply { marginEnd = dp(CARD_GAP_DP) })
-        inputs.forEach { input ->
+        val cards = ArrayList<View>()
+        cards += iconCard("${TAG_INPUT}live-tv", "TV en vivo", "Aplicación de TV", R.drawable.ic_tv, "TV en vivo") { openTelevisionApp() }
+        inputs.mapTo(cards) { input ->
             val state = TvInputRepository.stateLabel(input.state)
-            val card = iconCard(
+            iconCard(
                 "$TAG_INPUT${input.id}", input.label, state,
                 if (input.passthrough) R.drawable.ic_input else R.drawable.ic_tv,
                 "${input.label}, $state",
             ) { showInputDetails(input) }
-            row.addView(card, LinearLayout.LayoutParams(dp(CARD_WIDTH_DP), dp(CARD_HEIGHT_DP)).apply { marginEnd = dp(CARD_GAP_DP) })
         }
-        scroll.addView(row)
-        return scroll
+        return arrange(cards)
     }
 
     // ---------------------------------------------------------------- data
@@ -653,11 +1076,15 @@ class LauncherActivity : Activity() {
         runOnWorker {
             val discovered = appDiscovery.discover()
             runOnUiThread {
-                val changed = !appsLoaded ||
-                    discovered.map { it.packageName to it.label } != apps.map { it.packageName to it.label }
+                if (destroyed) return@runOnUiThread
+                val first = !appsLoaded
+                val changed = first || discovered != apps
                 apps = discovered
                 appsLoaded = true
-                if (changed) refreshContent(currentFocus?.tag as? String ?: FOCUS_FIRST_CARD)
+                if (changed) {
+                    cardCache.keys.retainAll(discovered.mapTo(HashSet(), LaunchableApp::packageName))
+                    refreshContent(if (first) FOCUS_FIRST_CARD else window.currentFocus?.tag as? String ?: FOCUS_FIRST_CARD, animate = first)
+                }
             }
         }
     }
@@ -679,84 +1106,54 @@ class LauncherActivity : Activity() {
 
     // ---------------------------------------------------------------- wallpaper
 
+    private fun reloadWallpaper() {
+        wallpaperLoaded = false
+        loadWallpaperIfNeeded()
+    }
+
     private fun loadWallpaperIfNeeded() {
-        if (wallpaperBitmap != null) return
+        if (wallpaperLoaded) return
         val customPath = preferences.wallpaperUri()?.let { Uri.parse(it).path }
+        val scene = look.scene
+        val metrics = resources.displayMetrics
+        val gpuBitmap = window.decorView.isHardwareAccelerated
         runOnWorker {
-            val bitmap = decodeWallpaper(customPath)
+            val loaded = wallpaperStore.load(customPath, scene, metrics.widthPixels, metrics.heightPixels, gpuBitmap)
             runOnUiThread {
-                if (destroyed) return@runOnUiThread
-                wallpaperBitmap = bitmap
-                wallpaperView.setImageBitmap(bitmap)
+                // A quicker second choice may already be loading; only the current one is shown.
+                if (destroyed || loaded == null || scene != look.scene) return@runOnUiThread
+                wallpaperLoaded = true
+                wallpaperView.setImageBitmap(loaded.bitmap)
+                if (budget.animated) {
+                    wallpaperView.alpha = 0f
+                    wallpaperView.animate().alpha(1f).setDuration(budget.focusMs * 3)
+                } else {
+                    wallpaperView.alpha = 1f
+                }
+                if (wallpaperAccent != loaded.accent) {
+                    wallpaperAccent = loaded.accent
+                    if (look.accent == AccentChoice.AUTO) rebuildLook()
+                }
             }
         }
     }
 
-    /** Decodes at most 1920×1080; falls back to the bundled wallpaper if the saved file is unusable. */
-    private fun decodeWallpaper(customPath: String?): Bitmap? {
-        val file = customPath?.let(::File)?.takeIf(File::isFile)
-        if (file != null) {
-            decodeSampled { options -> BitmapFactory.decodeFile(file.absolutePath, options) }?.let { return it }
-        }
-        return decodeSampled { options -> BitmapFactory.decodeResource(resources, R.drawable.wallpaper, options) }
+    override fun useScene(scene: Scene) {
+        val hadImage = userImageActive
+        preferences.setWallpaperUri(null)
+        val changed = scene != look.scene
+        applyLook(look.copy(scene = scene))
+        if (hadImage && !changed) reloadWallpaper()
     }
 
-    private fun decodeSampled(decode: (BitmapFactory.Options) -> Bitmap?): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        decode(bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        val options = BitmapFactory.Options().apply {
-            inSampleSize = sampleSizeFor(bounds.outWidth, bounds.outHeight)
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        return try {
-            decode(options)
-        } catch (_: OutOfMemoryError) {
-            null
-        }
-    }
-
-    private fun sampleSizeFor(width: Int, height: Int): Int {
-        var sample = 1
-        while (width / (sample * 2) >= MAX_WALLPAPER_WIDTH && height / (sample * 2) >= MAX_WALLPAPER_HEIGHT) sample *= 2
-        return sample
-    }
-
-    private fun saveWallpaper(uri: Uri): File {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-            ?: throw IOException("No se pudo leer la imagen seleccionada.")
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-            throw IOException("El archivo seleccionado no es una imagen válida.")
-        }
-        val options = BitmapFactory.Options().apply { inSampleSize = sampleSizeFor(bounds.outWidth, bounds.outHeight) }
-        val decoded = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
-            ?: throw IOException("No se pudo decodificar la imagen seleccionada.")
-        val scale = minOf(1f, MAX_WALLPAPER_WIDTH / decoded.width.toFloat(), MAX_WALLPAPER_HEIGHT / decoded.height.toFloat())
-        val bitmap = if (scale < 1f) {
-            Bitmap.createScaledBitmap(decoded, (decoded.width * scale).toInt(), (decoded.height * scale).toInt(), true)
-                .also { if (it !== decoded) decoded.recycle() }
-        } else {
-            decoded
-        }
-        val directory = File(filesDir, "wallpapers").apply { mkdirs() }
-        val temp = File(directory, "user-wallpaper.tmp")
-        val target = File(directory, "user-wallpaper.jpg")
-        val saved = try {
-            temp.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, WALLPAPER_QUALITY, it) }
-        } finally {
-            bitmap.recycle()
-        }
-        if (!saved || !temp.renameTo(target)) {
-            temp.delete()
-            throw IOException("No se pudo guardar la imagen seleccionada.")
-        }
-        return target
+    override fun useUserImage() {
+        preferences.setWallpaperUri(Uri.fromFile(wallpaperStore.userFile).toString())
+        reloadWallpaper()
     }
 
     // ---------------------------------------------------------------- panels
 
-    private fun panel() = PanelDialog(this)
+    override fun panel() = PanelDialog(this, theme, budget.focusMs, panelFocus)
 
     private fun toast(message: String, long: Boolean = false) =
         Toast.makeText(this, message, if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
@@ -781,6 +1178,9 @@ class LauncherActivity : Activity() {
             .item(if (hidden) "Mostrar aplicación" else "Ocultar aplicación", if (hidden) null else "Se puede restaurar en Ajustes → Aplicaciones ocultas") {
                 preferences.toggleHidden(app.packageName)
                 refreshContent(null)
+            }
+            .item("Información y desinstalación", "Espacio, permisos y desinstalar en los ajustes de Android") {
+                if (!SystemShortcuts.openAppDetails(this, app.packageName)) toast("Android no permitió abrir los detalles.", long = true)
             }
             .show()
     }
@@ -899,30 +1299,46 @@ class LauncherActivity : Activity() {
             .show()
     }
 
-    private fun askCategoryName(title: String, initial: String, onName: (String) -> Unit) {
+    private fun askCategoryName(title: String, initial: String, onName: (String) -> Unit) = askText(
+        title, "Máximo ${LauncherLogic.MAX_CATEGORY_LENGTH} caracteres.", "Nombre de categoría", initial,
+        onCancel = { if (title.startsWith("Renombrar")) manageCategories() }, onText = onName,
+    )
+
+    private fun askText(
+        title: String,
+        message: String,
+        hint: String,
+        initial: String,
+        accept: String = "Guardar",
+        maxLength: Int = 60,
+        onCancel: () -> Unit = {},
+        onText: (String) -> Unit,
+    ) {
         val input = EditText(this).apply {
-            hint = "Nombre de categoría"
+            this.hint = hint
+            filters = arrayOf(InputFilter.LengthFilter(maxLength))
             setText(initial)
+            setSelection(text.length)
             isSingleLine = true
             textSize = 20f
             setTextColor(Color.WHITE)
             setHintTextColor(Color.rgb(160, 175, 172))
-            background = getDrawable(R.drawable.field_background)
+            background = theme.field()
             setPadding(dp(18), dp(12), dp(18), dp(12))
             imeOptions = EditorInfo.IME_ACTION_DONE
         }
         val dialog = panel()
             .title(title)
-            .message("Máximo ${LauncherLogic.MAX_CATEGORY_LENGTH} caracteres.")
+            .message(message)
             .view(input)
-            .positive("Guardar") { onName(input.text.toString()) }
-            .negative("Cancelar") { if (title.startsWith("Renombrar")) manageCategories() }
+            .positive(accept) { onText(input.text.toString()) }
+            .negative("Cancelar", onCancel)
             .show()
         // The on-screen keyboard owns DPAD focus while typing, so its Done key must save.
         input.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_DONE) {
                 dialog.dismiss()
-                onName(input.text.toString())
+                onText(input.text.toString())
                 true
             } else {
                 false
@@ -994,18 +1410,27 @@ class LauncherActivity : Activity() {
 
     // ---- settings
 
-    private fun showSettings() {
-        panel()
+    override fun showSettings() {
+        panel().side()
             .title("Ajustes")
-            .item("Fondo y brillo", "Imagen y oscurecimiento del fondo (no el brillo del televisor)") { showWallpaperSettings() }
-            .item("Categorías", "Crear, renombrar, ordenar y eliminar") { manageCategories() }
-            .item("Aplicaciones ocultas", "Mostrar de nuevo lo que ocultaste") { manageHiddenApps() }
-            .item("Respaldo y migración", "Exportar o importar tus preferencias") { showBackup() }
-            .item("Centro de actualizaciones", "Versión ${BuildConfig.VERSION_NAME}") { showUpdateCenter() }
-            .item("Ayuda", "Cómo abrir NOBLEX, volver a Google TV y recuperarte de un problema") { showHelp() }
-            .item("Acerca de NOBLEX LAUNCHER") { showAbout() }
-            .item("Establecer como launcher predeterminado", homeRoleSubtitle()) { requestHomeRole() }
-            .item("Volver al launcher original", "Cómo restaurar Google TV como inicio") { showRestoreInstructions() }
+            .section("Personalizar")
+            .item("Apariencia", "Colores, tarjetas, distribución y animaciones", R.drawable.ic_style) { lookPanels.showAppearance() }
+            .item("Fondo de pantalla", "Fondos incluidos, tu imagen y efectos", R.drawable.ic_image) { lookPanels.showWallpaper() }
+            .item("Pantalla de inicio", "Saludo, reloj, reposo y atajos", R.drawable.ic_tv) { lookPanels.showHomeScreen() }
+            .section("Televisor")
+            .item("Rendimiento", "Nivel ${governor.level.label.lowercase()} · ${look.performance.label}", R.drawable.ic_speed) { lookPanels.showPerformance() }
+            .item("Imagen y vídeo", "Resolución, HDR y formatos compatibles", R.drawable.ic_input) { lookPanels.showVideo() }
+            .section("Aplicaciones")
+            .item("Categorías", "Crear, renombrar, ordenar y eliminar", R.drawable.ic_apps) { manageCategories() }
+            .item("Aplicaciones ocultas", "Mostrar de nuevo lo que ocultaste", R.drawable.ic_apps) { manageHiddenApps() }
+            .section("Sistema")
+            .item("Respaldo y migración", "Exportar o importar tus preferencias", R.drawable.ic_update) { showBackup() }
+            .item("Centro de actualizaciones", "Versión ${BuildConfig.VERSION_NAME}", R.drawable.ic_update) { showUpdateCenter() }
+            .item("Launcher predeterminado", homeRoleSubtitle(), R.drawable.ic_settings) { requestHomeRole() }
+            .item("Volver al launcher original", "Cómo restaurar Google TV como inicio", R.drawable.ic_settings) { showRestoreInstructions() }
+            .section("Información")
+            .item("Ayuda", "Control remoto, atajos y recuperación", R.drawable.ic_info) { showHelp() }
+            .item("Acerca de NOBLEX LAUNCHER", icon = R.drawable.ic_info) { showAbout() }
             .show()
     }
 
@@ -1037,17 +1462,7 @@ class LauncherActivity : Activity() {
         }
     }
 
-    private fun showWallpaperSettings() {
-        panel()
-            .title("Fondo y brillo")
-            .item("Elegir imagen", "Desde el almacenamiento del televisor") { chooseWallpaper() }
-            .item("Brillo del fondo", "Oscurecimiento actual: ${preferences.wallpaperDim()} %") { showWallpaperDim() }
-            .item("Restaurar fondo original", "Montañas y bosque incluidos") { restoreWallpaper() }
-            .negative("Volver") { showSettings() }
-            .show()
-    }
-
-    private fun chooseWallpaper() {
+    override fun chooseWallpaper() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "image/*"
@@ -1059,15 +1474,7 @@ class LauncherActivity : Activity() {
         }
     }
 
-    private fun restoreWallpaper() {
-        preferences.setWallpaperUri(null)
-        File(File(filesDir, "wallpapers"), "user-wallpaper.jpg").delete()
-        wallpaperBitmap = null
-        loadWallpaperIfNeeded()
-        toast("Fondo original restaurado.")
-    }
-
-    private fun showWallpaperDim() {
+    override fun showWallpaperDim() {
         val value = text("", 18f, Color.WHITE)
         fun render(progress: Int) { value.text = "Oscurecimiento: $progress %" }
         val slider = SeekBar(this).apply {
@@ -1076,7 +1483,7 @@ class LauncherActivity : Activity() {
             keyProgressIncrement = 2
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
-                    dimView.alpha = value / 100f
+                    applyDim(value)
                     render(value)
                 }
 
@@ -1091,13 +1498,13 @@ class LauncherActivity : Activity() {
             addView(value)
             addView(slider, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)))
         }
-        panel()
+        panel().side()
             .title("Brillo del fondo")
             .message("Solo oscurece la imagen de fondo del launcher para leer mejor; no cambia el brillo del televisor. Usa ◀ ▶ para ajustar.")
             .view(content)
-            .positive("Listo") { preferences.setWallpaperDim(slider.progress); showWallpaperSettings() }
-            .negative("Cancelar") { showWallpaperSettings() }
-            .onDismiss { dimView.alpha = preferences.wallpaperDim() / 100f }
+            .positive("Listo") { preferences.setWallpaperDim(slider.progress); applyDim(); lookPanels.showWallpaper() }
+            .negative("Cancelar") { lookPanels.showWallpaper() }
+            .onDismiss { applyDim() }
             .show()
     }
 
@@ -1105,7 +1512,7 @@ class LauncherActivity : Activity() {
         val hidden = preferences.hiddenApps()
         val entries = apps.filter { it.packageName in hidden }
         if (entries.isEmpty()) {
-            panel().title("Aplicaciones ocultas").message("No hay aplicaciones ocultas.").negative("Volver") { showSettings() }.show()
+            panel().title("Aplicaciones ocultas").message("No hay aplicaciones ocultas.").back { showSettings() }.show()
             return
         }
         val builder = panel().title("Aplicaciones ocultas").message("Elige una para mostrarla de nuevo.")
@@ -1117,7 +1524,7 @@ class LauncherActivity : Activity() {
                 manageHiddenApps()
             }
         }
-        builder.negative("Volver") { showSettings() }.show()
+        builder.back { showSettings() }.show()
     }
 
     // ---- backup
@@ -1126,14 +1533,14 @@ class LauncherActivity : Activity() {
         panel()
             .title("Respaldo y migración")
             .message(
-                "Guarda favoritos, categorías, orden, aplicaciones ocultas, fondo y brillo en un archivo local. " +
+                "Guarda favoritos, categorías, orden, aplicaciones ocultas, apariencia, fondo y brillo en un archivo local. " +
                     "Sirve para pasar tus preferencias del paquete de prueba (.debug) a la versión definitiva, " +
                     "porque Android no migra datos entre aplicaciones distintas. El archivo nunca se sube a internet.",
             )
             .item("Exportar preferencias") { exportBackup() }
             .item("Importar desde esta aplicación", "Respaldos guardados por este paquete") { importFromOwnFolder() }
             .item("Importar desde otro archivo…", "Por ejemplo Download/NoblexLauncher") { pickBackupFile() }
-            .negative("Volver") { showSettings() }
+            .back { showSettings() }
             .show()
     }
 
@@ -1203,11 +1610,9 @@ class LauncherActivity : Activity() {
                         if (destroyed) return@runOnUiThread
                         result.fold(
                             onSuccess = { count ->
-                                dimView.alpha = preferences.wallpaperDim() / 100f
-                                wallpaperBitmap = null
-                                loadWallpaperIfNeeded()
                                 currentFilter = FILTER_ALL
-                                refreshContent(FOCUS_FIRST_CARD)
+                                applyLook(preferences.appearance())
+                                reloadWallpaper()
                                 toast("Preferencias importadas ($count elementos).", long = true)
                             },
                             onFailure = { toast(it.message ?: "No se pudo importar.", long = true) },
@@ -1230,7 +1635,7 @@ class LauncherActivity : Activity() {
                     "Android te pedirá confirmar cada instalación. Nada se descarga sin que lo pidas aquí.",
             )
             .positive("Buscar actualización") { checkForUpdates() }
-            .negative("Volver") { showSettings() }
+            .back { showSettings() }
             .show()
     }
 
@@ -1317,7 +1722,10 @@ class LauncherActivity : Activity() {
         panel()
             .title("Ayuda")
             .message(
-                "• Abrir NOBLEX: desde Google TV, Aplicaciones → NOBLEX LAUNCHER. El botón INICIO puede abrir Google TV en este televisor.\n" +
+                "• Atajos: MENU organiza la aplicación o categoría enfocada; las teclas 1 a 9 abren tus favoritos; " +
+                    "la tecla de búsqueda, o Herramientas → Buscar, encuentra aplicaciones.\n" +
+                    "• En los menús, ◀ ▶ cambian un valor y el resultado se ve al instante.\n" +
+                    "• Abrir NOBLEX: desde Google TV, Aplicaciones → NOBLEX LAUNCHER. El botón INICIO puede abrir Google TV en este televisor.\n" +
                     "• Volver a Google TV: pulsa INICIO, o usa «Volver al launcher original» en Ajustes.\n" +
                     "• Ver todas las aplicaciones: categoría «Todas» o Herramientas → Aplicaciones instaladas.\n" +
                     "• Si algo falla: Ajustes de Android → Aplicaciones → NOBLEX LAUNCHER → Forzar detención; " +
@@ -1349,7 +1757,7 @@ class LauncherActivity : Activity() {
                 "NOBLEX LAUNCHER no elimina ni desactiva Google TV. Para que el inicio vuelva a ser Google TV: " +
                     "abre «Ajustes de inicio» y elige Google TV (si tu televisor no lo permite, Ajustes de Android → " +
                     "Aplicaciones → Ver todas → NOBLEX LAUNCHER → Borrar valores predeterminados). " +
-                    "Desde un computador también puedes ejecutar scripts/restore_google_home.sh.",
+                    "Desde un computador también puedes ejecutar scripts/tv_home.sh restore-google.",
             )
             .positive("Abrir ajustes de inicio") {
                 if (!SystemShortcuts.openHomeSettings(this) && !SystemShortcuts.openSettings(this)) {
@@ -1367,6 +1775,9 @@ class LauncherActivity : Activity() {
     private fun tools(): List<Tool> {
         val network = ConnectivityStatus.network(this)
         return listOf(
+            Tool("search", "Buscar", "Encontrar una aplicación", R.drawable.ic_search, ::askSearch),
+            Tool("look", "Apariencia", "Colores y animaciones", R.drawable.ic_style) { lookPanels.showAppearance() },
+            Tool("speed", "Rendimiento", "Nivel ${governor.level.label.lowercase()}", R.drawable.ic_speed) { lookPanels.showPerformance() },
             Tool("wifi", "Wi-Fi", ConnectivityStatus.wifiText(network), R.drawable.ic_wifi, ::showWifi),
             Tool("bluetooth", "Bluetooth", ConnectivityStatus.bluetoothText(ConnectivityStatus.bluetooth()), R.drawable.ic_bluetooth, ::showBluetooth),
             Tool("tv", "TV en vivo", "Aplicación de TV", R.drawable.ic_tv, ::openTelevisionApp),
@@ -1385,13 +1796,15 @@ class LauncherActivity : Activity() {
         )
     }
 
-    private fun launchApp(app: LaunchableApp) {
+    private fun launchApp(app: LaunchableApp, origin: View? = null) {
         val launchIntent = packageManager.getLaunchIntentForPackage(app.packageName)
             ?: packageManager.getLeanbackLaunchIntentForPackage(app.packageName)
             ?: Intent(Intent.ACTION_MAIN).setComponent(ComponentName(app.packageName, app.activityName))
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         try {
-            startActivity(launchIntent)
+            val reveal = origin?.takeIf { budget.animated && governor.level != VisualLevel.ESSENTIAL }
+                ?.let { ActivityOptions.makeClipRevealAnimation(it, 0, 0, it.width, it.height).toBundle() }
+            startActivity(launchIntent, reveal)
             preferences.recordLaunch(app.packageName)
         } catch (error: ActivityNotFoundException) {
             Toast.makeText(this, "No se pudo abrir ${app.label}.", Toast.LENGTH_LONG).show()
@@ -1404,9 +1817,12 @@ class LauncherActivity : Activity() {
 
     private fun updateClock() {
         val now = Date()
-        clockView.text = SimpleDateFormat("HH:mm", Locale.getDefault()).format(now)
-        dateView.text = SimpleDateFormat("EEEE, d 'de' MMMM", Locale.getDefault()).format(now)
+        val time = SimpleDateFormat(if (look.clock24) "HH:mm" else "h:mm a", Locale.getDefault()).format(now)
+        val day = SimpleDateFormat("EEEE, d 'de' MMMM", Locale.getDefault()).format(now)
             .replaceFirstChar { it.titlecase(Locale.getDefault()) }
+        clockView.text = time
+        dateView.text = day
+        idleScreen.render(time, day)
     }
 
     private fun sectionTitle(title: String): View =
@@ -1430,10 +1846,11 @@ class LauncherActivity : Activity() {
             isFocusable = true
             isClickable = true
             setTextColor(Color.WHITE)
-            background = getDrawable(R.drawable.focus_chip)
+            background = theme.chip()
+            stateListAnimator = null
             setOnClickListener { onClick() }
             setOnFocusChangeListener { view, hasFocus ->
-                (view as Button).setTextColor(if (hasFocus) Color.rgb(24, 36, 37) else Color.WHITE)
+                (view as Button).setTextColor(if (hasFocus) theme.ink else Color.WHITE)
             }
         }
 
@@ -1478,12 +1895,19 @@ class LauncherActivity : Activity() {
         private const val CLOCK_UPDATE_MS = 60_000L
         private const val PACKAGE_CHANGE_DEBOUNCE_MS = 700L
         private const val REQUEST_WALLPAPER = 1201
-        private const val MAX_WALLPAPER_WIDTH = 1920
-        private const val MAX_WALLPAPER_HEIGHT = 1080
-        private const val WALLPAPER_QUALITY = 88
-        private const val CARD_WIDTH_DP = 212
-        private const val CARD_HEIGHT_DP = 176
         private const val CARD_GAP_DP = 14
-        private const val ARTWORK_HEIGHT_DP = 108
+        private const val LABELED_EXTRA_DP = 68
+        private const val PLAIN_EXTRA_DP = 20
+        private const val STRIP_PADDING_DP = 6
+        private const val GRID_HEIGHT_DP = 296
+        private const val NO_KEY = -1
+        private const val MAX_STAGGERED = 8
+        private const val MAX_RESULTS = 12
+        private const val MODE_CONFIRM_MS = 15_000L
+        private const val DEPTH_SCALE = 1.06f
+        private const val LIVING_SCALE = 1.14f
+        private const val LIVING_PERIOD_MS = 45_000L
+        private val FOCUS_IN: Interpolator = OvershootInterpolator(1.6f)
+        private val FOCUS_OUT: Interpolator = DecelerateInterpolator(1.6f)
     }
 }

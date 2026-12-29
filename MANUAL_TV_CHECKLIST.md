@@ -27,4 +27,13 @@ Para hacer con el mando real. Marca cada punto solo si lo viste funcionar. **Tod
 - [ ] Comprueba que Google TV sigue disponible.
 - [ ] Abre NOBLEX: tus favoritos, categorías y fondo deben seguir ahí.
 
+## Apariencia y fluidez
+- [ ] Prueba los cinco estilos de Ajustes → Apariencia → Estilos rápidos y recorre las aplicaciones en cada uno: sin tirones ni tarjetas cortadas.
+- [ ] Con ◀ ▶ cambia color, tamaño y distribución: el resultado se ve detrás del panel.
+- [ ] Navega un minuto y abre Ajustes → Rendimiento: anota nivel visual, fluidez y CPU.
+- [ ] Tras ver vídeo una hora, vuelve a NOBLEX: debe seguir fluido.
+- [ ] Ajustes → Imagen y vídeo: anota modos, HDR y decodificadores. Si hay varios modos, prueba uno **sin confirmar**: a los 15 segundos debe volver el anterior.
+- [ ] Activa el reloj de reposo, espera y pulsa una tecla: vuelve a la pantalla sin abrir nada.
+- [ ] Pulsa 1 en el mando: abre el primer favorito.
+
 Si algo falla, consulta `ROLLBACK.md`.
