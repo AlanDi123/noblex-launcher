@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">NOBLEX LAUNCHER</string>
+    <item name="card_position" type="id" />
 </resources>

@@ -1,5 +1,7 @@
 package io.github.alandi123.noblexlauncher
 
+import java.text.Normalizer
+
 /** Pure list/category rules, kept free of Android types so they can be unit tested. */
 object LauncherLogic {
     val RESERVED_CATEGORY_NAMES = setOf("Favoritos", "Todas", "Recientes", "Entradas")
@@ -29,6 +31,54 @@ object LauncherLogic {
 
     fun recordRecent(recents: List<String>, packageName: String, limit: Int): List<String> =
         (listOf(packageName) + recents.filter { it != packageName }).take(limit)
+
+    /** Lowercase without accents, so "peliculas" finds "Películas". */
+    fun searchable(text: String): String =
+        Normalizer.normalize(text, Normalizer.Form.NFD).replace(COMBINING_MARKS, "").lowercase().trim()
+
+    /** Matches ordered by relevance: name prefix, then word prefix, then anywhere. Blank queries match nothing. */
+    fun <T> search(query: String, items: List<T>, label: (T) -> String): List<T> {
+        val needle = searchable(query)
+        if (needle.isEmpty()) return emptyList()
+        return items.mapNotNull { item ->
+            val name = searchable(label(item))
+            val rank = when {
+                name.startsWith(needle) -> 0
+                " $needle" in name -> 1
+                needle in name -> 2
+                else -> return@mapNotNull null
+            }
+            Triple(rank, name, item)
+        }.sortedWith(compareBy({ it.first }, { it.second })).map { it.third }
+    }
+
+    fun greeting(hour: Int): String = when (hour) {
+        in 6..12 -> "Buenos días"
+        in 13..19 -> "Buenas tardes"
+        else -> "Buenas noches"
+    }
+
+    /** Night dimming adds to the user's own setting between 22:00 and 07:00. */
+    fun effectiveDim(base: Int, nightDim: Boolean, hour: Int): Int =
+        if (nightDim && (hour >= 22 || hour < 7)) (base + NIGHT_EXTRA_DIM).coerceAtMost(MAX_TOTAL_DIM) else base
+
+    class Crop(val x: Int, val y: Int, val width: Int, val height: Int, val outWidth: Int, val outHeight: Int)
+
+    /** Centered crop with the target's aspect ratio. Scales down when needed and never enlarges. */
+    fun coverCrop(width: Int, height: Int, targetWidth: Int, targetHeight: Int): Crop {
+        val wider = width.toLong() * targetHeight > height.toLong() * targetWidth
+        val cropWidth = if (wider) (height.toLong() * targetWidth / targetHeight).toInt().coerceAtLeast(1) else width
+        val cropHeight = if (wider) height else (width.toLong() * targetHeight / targetWidth).toInt().coerceAtLeast(1)
+        val shrink = cropWidth > targetWidth
+        return Crop(
+            (width - cropWidth) / 2, (height - cropHeight) / 2, cropWidth, cropHeight,
+            if (shrink) targetWidth else cropWidth, if (shrink) targetHeight else cropHeight,
+        )
+    }
+
+    private val COMBINING_MARKS = Regex("\\p{Mn}+")
+    private const val NIGHT_EXTRA_DIM = 30
+    private const val MAX_TOTAL_DIM = 80
 
     private val STREAMING = setOf(
         "com.netflix.ninja", "com.disney.disneyplus", "com.wbd.stream", "com.amazon.amazonvideo.livingroom",

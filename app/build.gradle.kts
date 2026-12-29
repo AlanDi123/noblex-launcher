@@ -67,6 +67,9 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+        unitTests.isIncludeAndroidResources = true
+        // Optional: -Pscreenshots=<dir> saves design screenshots of the real screens.
+        unitTests.all { it.systemProperty("noblex.screenshots", providers.gradleProperty("screenshots").getOrElse("")) }
     }
 
     lint {
@@ -84,4 +87,5 @@ dependencies {
     implementation("androidx.work:work-runtime-ktx:2.10.0")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+    testImplementation("org.robolectric:robolectric:4.16.1")
 }

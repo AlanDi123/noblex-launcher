@@ -1,5 +1,20 @@
 # Registro de cambios
 
+## Sin publicar
+
+Compilado y probado con pruebas unitarias y Robolectric; **pendiente de validar en el televisor real** (ver MANUAL_TV_CHECKLIST.md).
+
+- Apariencia: cinco estilos rápidos, color de acento, esquinas, tamaño y distribución de tarjetas, zoom del foco, velocidad de animación y etiquetas.
+- Fondos generados en el televisor, además de la foto incluida y la imagen propia. La imagen propia se recorta a la pantalla y respeta su orientación.
+- Rendimiento adaptable: tres niveles visuales según fotogramas medidos, temperatura y memoria, con modo manual.
+- Imagen y vídeo: información de pantalla, HDR y decodificadores; prueba de modos de pantalla con vuelta automática.
+- Pantalla de inicio: saludo, nombre, formato de hora, fecha y reloj de reposo.
+- Búsqueda de aplicaciones y teclas 1–9 para favoritos.
+- Menús rediseñados: panel lateral, secciones, valores que cambian con ◀ ▶ y ATRÁS al menú anterior.
+- Las tarjetas se reutilizan al cambiar de categoría y solo se releen las aplicaciones que cambiaron.
+- El respaldo incluye la apariencia; los respaldos anteriores siguen siendo válidos.
+- Corregido el degradado superior del fondo, que estaba invertido.
+
 ## 0.2.0-rc.1 — Candidato de release (no publicado)
 
 - Fase 6: pruebas de aceptación por ADB (ver ACCEPTANCE_REPORT.md), `UpdateVerifier` (comprobaciones de hash, tamaño, certificado e identidad extraídas y probadas), nuevas pruebas unitarias, MANUAL_TV_CHECKLIST.md y lista de firma para el propietario en SIGNING.md.
